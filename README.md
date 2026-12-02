@@ -1,3 +1,7 @@
+> **Fork 开发分支：账号网络联动（macOS / Clash Verge）**
+>
+> 此分支增加账号与网络绑定功能，不是上游正式发布版。使用前请阅读 [账号网络联动说明](docs/ACCOUNT-NETWORK.md)。尚未完成真实账号切换验收。
+
 <div align="center">
 
 # Claude 切换器
