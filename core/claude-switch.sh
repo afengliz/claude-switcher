@@ -533,7 +533,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, quote
 
 
 DOMAINS = (
@@ -631,7 +631,7 @@ def controller_config(clash_dir):
     fail("未找到本机 Clash 控制接口，无法验证内核规则")
 
 
-def api_get(endpoint, secret, path):
+def api_get(endpoint, secret, path, method="GET", body=None):
     headers = {"Accept": "application/json"}
     if secret:
         headers["Authorization"] = "Bearer " + secret
@@ -647,10 +647,16 @@ def api_get(endpoint, secret, path):
             cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
             connection = cls(host, port, timeout=2)
         # http.client connects directly; inherited proxy variables are never used.
-        connection.request("GET", path, headers=headers)
+        # JSON-only controller mutations; credentials remain in headers.
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(body).encode("utf-8")
+        connection.request(method, path, body=body, headers=headers)
         response = connection.getresponse()
-        if response.status != 200:
+        if response.status not in ({200} if method == "GET" else {200, 204}):
             fail("Clash 内核接口未返回成功状态")
+        if response.status == 204:
+            return {}
         data = response.read(2 * 1024 * 1024 + 1)
         if len(data) > 2 * 1024 * 1024:
             fail("Clash 内核接口响应过大")
@@ -861,12 +867,164 @@ def assess_probe(policy, expected_ip, output, exit_code):
     return "ok:STUN 仅返回代理出口地址"
 
 
+
+def network_config(path):
+    if path.is_symlink():
+        fail("账号网络配置不能是符号链接")
+    if not path.exists():
+        return {}
+    if path.stat().st_size > 16384:
+        fail("账号网络配置过大")
+    return validate_network(json.loads(read_text(path)))
+
+
+def validate_network(value):
+    if not isinstance(value, dict) or set(value) - set("ABCD"):
+        fail("账号网络配置必须使用 A–D 槽位")
+    for item in value.values():
+        if not isinstance(item, dict) or set(item) != {"node", "expected_ip", "country"}:
+            fail("每个账号须配置节点、固定 IPv4 和国家")
+        node = item["node"]
+        if (not isinstance(node, str) or not node or len(node) > 200
+                or any(ord(c) < 32 for c in node)
+                or node.upper() in {"DIRECT", "REJECT", "GLOBAL", "PASS"}):
+            fail("账号节点无效")
+        if not isinstance(item["expected_ip"], str):
+            fail("需要有效的固定公网 IPv4")
+        try:
+            address = ipaddress.IPv4Address(item["expected_ip"])
+        except (ValueError, TypeError):
+            fail("需要有效的固定公网 IPv4")
+        if not address.is_global:
+            fail("需要固定公网 IPv4")
+        if not isinstance(item["country"], str) or not re.fullmatch(r"[A-Z]{2}", item["country"]) or item["country"] == "CN":
+            fail("需要有效的目标国家")
+    return value
+
+
+def network_action(action, clash_dir, base_dir, group, args):
+    if base_dir.is_symlink():
+        fail("账号网络目录不能是符号链接")
+    path = base_dir / "account-network.json"
+    bindings = network_config(path)
+    if action == "network-get":
+        print(json.dumps(bindings, ensure_ascii=False))
+        return
+    if action == "network-set":
+        value = validate_network(json.loads(args[0]))
+        if base_dir.is_symlink():
+            fail("账号网络目录不能是符号链接")
+        base_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        script_path = clash_dir / "profiles" / "Script.js"
+        if script_path.is_symlink():
+            fail("全局脚本不能是符号链接")
+        old = read_text(script_path) if script_path.exists() else ""
+        begin = "// >>> account-network routes >>>"
+        end = "// <<< account-network routes <<<"
+        if (old.count(begin) != old.count(end) or old.count(begin) > 1
+                or (begin in old and old.index(begin) > old.index(end))):
+            fail("账号网络规则块损坏")
+        stripped = re.sub(re.escape(begin) + r".*?" + re.escape(end), "", old, flags=re.S)
+        if value:
+            policy_file = base_dir / "webrtc-policy"
+            if not policy_file.exists() or read_text(policy_file).strip() != "reject":
+                fail("账号网络绑定需先明确设置并应用 WebRTC reject 策略")
+            if not re.search(r"function\s+main\s*\(", stripped):
+                fail("请先在 Clash 全局脚本设置 main(config)")
+            # Put this wrapper last so pre-existing custom wrappers cannot
+            # prepend conflicting process rules ahead of these bindings.
+            pinned = rule_strings(group, "reject") + [
+                "DOMAIN,www.cloudflare.com," + group,
+                "PROCESS-PATH-REGEX,^/Applications/Claude[.]app/Contents/.*," + group]
+            block = (begin + "\n;(function(){const previous=main;const pinned="
+                     + json.dumps(pinned, ensure_ascii=False)
+                     + ";main=function(config,...args){const result=previous(config,...args);"
+                     + "if(!result||!Array.isArray(result.rules))throw new Error('Account network: missing rules');"
+                     + "result.rules=pinned.concat(result.rules.filter(r=>!pinned.includes(r)));"
+                     + "result['find-process-mode']='always';return result;};})();\n" + end + "\n")
+            write_changes({path: json.dumps(value, ensure_ascii=False) + "\n",
+                           script_path: stripped.rstrip() + "\n\n" + block})
+            path.chmod(0o600)
+        else:
+            write_changes({script_path: stripped})
+            if path.exists():
+                path.unlink()
+        print("OK:账号网络绑定已保存（下次切换时生效）")
+        return
+    if action not in {"network-apply", "network-verify"} or len(args) != 2:
+        fail("账号网络操作无效")
+    target, country = args
+    if target not in bindings:
+        fail("请先为目标账号配置网络绑定；不会沿用上一账号线路")
+    item = bindings[target]
+    if item["country"] != country:
+        fail("账号网络国家与系统目标不一致，请先手动配置目标地区")
+    endpoint, secret = controller_config(clash_dir)
+    # Keep existing preflight and exact pinned-rule validation. No repair or mode change.
+    verify_runtime(clash_dir, group, "reject")
+    config = api_get(endpoint, secret, "/configs")
+    if str(config.get("find-process-mode", "")).lower() not in {"strict", "always"}:
+        fail("账号网络绑定需要开启 Clash 进程识别")
+    state = api_get(endpoint, secret, "/proxies").get("proxies", {})
+    selector = state.get(group, {})
+    node = state.get(item["node"], {})
+    if (selector.get("type") != "Selector" or item["node"] not in selector.get("all", [])
+            or not node or "all" in node or "now" in node
+            or str(node.get("type", "")).lower() in {"direct", "reject", "pass", "rejectdrop", "block"}):
+        fail("绑定节点必须是 Claude 代理组内的具体代理节点")
+    rules = api_get(endpoint, secret, "/rules").get("rules", [])
+    # The first 16 rules are the switcher's standard pinned rules. The next two
+    # must pin both our probe and all desktop processes to the SAME selector.
+    offset = len(expected_rules())
+    required = [("Domain", "www.cloudflare.com"),
+                ("ProcessPathRegex", "^/Applications/Claude[.]app/Contents/.*")]
+    for index, (kind, payload) in enumerate(required, offset):
+        rule = rules[index] if index < len(rules) else {}
+        if (rule.get("type") != kind or rule.get("payload") != payload
+                or rule.get("proxy") != group or (rule.get("extra") or {}).get("disabled")):
+            fail("请先配置账号网络专用的出口探测与 Claude 进程置顶规则")
+    old = selector.get("now")
+    if not old:
+        fail("无法保存当前代理选择")
+    route = "/proxies/" + quote(group, safe="")
+    if action == "network-verify" and old != item["node"]:
+        fail("账号绑定节点已变化，Claude 保持关闭")
+    try:
+        if action == "network-apply":
+            api_get(endpoint, secret, route, "PUT", {"name": item["node"]})
+        clean = {k: v for k, v in os.environ.items() if k in {"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"}}
+        import subprocess
+        result = subprocess.run([
+            "curl", "-q", "--proxy", "", "--noproxy", "*", "-4", "-fsS",
+            "--connect-timeout", "5", "--max-time", "12", "--proto", "=https",
+            "https://www.cloudflare.com/cdn-cgi/trace"], env=clean,
+            capture_output=True, text=True, timeout=15)
+        trace = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        if result.returncode or trace.get("ip") != item["expected_ip"] or trace.get("loc") != item["country"]:
+            raise ValueError("exit mismatch")
+        final = api_get(endpoint, secret, "/proxies").get("proxies", {}).get(group, {})
+        if final.get("now") != item["node"]:
+            raise ValueError("selection changed")
+    except (Exception, SystemExit):
+        if action == "network-verify":
+            fail("账号出口重新验证失败，Claude 保持关闭")
+        try:
+            api_get(endpoint, secret, route, "PUT", {"name": old})
+        except (Exception, SystemExit):
+            fail("网络验证失败且代理选择恢复失败；Claude 保持关闭，请手动检查线路")
+        fail("网络切换或出口验证失败，已恢复代理选择；Claude 保持关闭")
+    print("OK:账号网络节点与固定出口已验证")
+
+
 def main():
     if len(sys.argv) < 5:
         fail("内部参数不足")
     action, clash_dir, base_dir, group = sys.argv[1:5]
     clash_dir = Path(clash_dir)
     base_dir = Path(base_dir)
+    if action.startswith("network-"):
+        network_action(action, clash_dir, base_dir, group, sys.argv[6:])
+        return 0
     policy_path = base_dir / "webrtc-policy"
     policy = sys.argv[5] if len(sys.argv) > 5 else ""
     policy = policy or (read_text(policy_path).strip() if policy_path.exists() else "proxy")
@@ -935,7 +1093,7 @@ import stat
 import sys
 import tempfile
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, quote
 
 
 DOMAINS = (
@@ -1103,7 +1261,7 @@ def resolve_controller(party_dir, base_dir):
     return None, secret, "未发现可用控制接口"
 
 
-def api_get(endpoint, secret, path):
+def api_get(endpoint, secret, path, method="GET", body=None):
     headers = {"Accept": "application/json"}
     if secret:
         headers["Authorization"] = "Bearer " + secret
@@ -2463,6 +2621,10 @@ install_staged() {  # $1=源文件 $2=目标文件
 }
 
 self_update() {
+    if [ -e "$BASE/account-network.json" ] || [ -L "$BASE/account-network.json" ]; then
+        echo "FAIL:已启用账号网络联动，请从 fork 构建更新，禁止上游覆盖绑定功能"
+        return 1
+    fi
     auto=0; check=0
     case "${1:-}" in
         --auto) auto=1 ;;
@@ -2907,6 +3069,10 @@ cli_lock_release() {
 }
 
 run_cli() {
+    if [ -e "$BASE/account-network.json" ] || [ -L "$BASE/account-network.json" ]; then
+        echo "FAIL:账号网络联动暂仅支持桌面版，不能通过此入口启动 CLI"
+        return 1
+    fi
     local cur dir cli_path audit var pid
     cli_lock_acquire || return 1
     [ -f "$BASE/current" ] || { echo "FAIL:请先在桌面切换器中初始化账号"; return 1; }
@@ -3106,6 +3272,18 @@ switch_to() {
     cur="none"; [ -f "$BASE/current" ] && cur=$(cat "$BASE/current")
     just_archived=0
 
+    if [ -e "$BASE/account-network.json" ] || [ -L "$BASE/account-network.json" ]; then
+        [ "$PROXY_MODE" = "clash-verge" ] || { echo "FAIL:账号网络联动目前仅支持 Clash Verge"; return 1; }
+        cli_lock_acquire || return 1
+        quit_claude || { echo "FAIL:Claude 未退出，未切换网络"; return 1; }
+        quit_cli || { echo "FAIL:Claude Code 未退出，未切换网络"; return 1; }
+        clash_rules network-apply "$target" "$COUNTRY_TARGET" || return 1
+        if ! check >/dev/null 2>&1; then
+            echo "FAIL:新线路环境审计未通过；账号数据未切换，Claude 保持关闭"
+            return 1
+        fi
+    fi
+
     # 首次运行:把当前登录中的状态收编为账号A
     if [ "$cur" = "none" ] && [ -d "$DATA" ] && [ -n "$(ls -A "$DATA" 2>/dev/null)" ]; then
         cli_lock_acquire || return 1
@@ -3137,6 +3315,9 @@ switch_to() {
         # 上次还原失败留下的 stage,在当前账号上重试合并
         if [ -d "$BASE/keep-stage" ]; then
             restore_keep_paths || { echo "FAIL:跨身份保留还原失败，暂存保留在 $BASE/keep-stage"; return 1; }
+        fi
+        if [ -e "$BASE/account-network.json" ]; then
+            clash_rules network-verify "$target" "$COUNTRY_TARGET" || return 1
         fi
         open -a "Claude"
         echo "INFO:当前已是账号$target"
@@ -3188,6 +3369,9 @@ switch_to() {
         fi
     fi
 
+    if [ -e "$BASE/account-network.json" ]; then
+        clash_rules network-verify "$target" "$COUNTRY_TARGET" || return 1
+    fi
     open -a "Claude"
     log "已切换到账号$target 并启动 ($(( $(date +%s) - t0 ))s)"
     echo "OK:已切换到账号$target ($(( $(date +%s) - t0 ))s)"
@@ -3213,6 +3397,10 @@ case "$operation" in
     fix) fix ;;
     status) status ;;
     switch) switch_to "${2:-}" ;;
+    account-network-get) clash_rules network-get ;;
+    account-network-set)
+        cli_lock_acquire && clash_rules network-set "${2:-}"
+        ;;
     set-region) set_region ;;
     set-client) set_client "${2:-}" ;;
     get-client) get_client ;;
