@@ -3,6 +3,12 @@ import AppKit
 import Darwin
 import UniformTypeIdentifiers
 
+struct AccountNetworkBinding: Codable {
+    var node: String = ""
+    var expected_ip: String = ""
+    var country: String = "SG"
+}
+
 // MARK: - 模型
 
 enum RowState { case pending, ok, warn, fail, skip }
@@ -870,6 +876,12 @@ final class VM: ObservableObject {
     @Published var loggingEnabled = true
     @Published var settingsMessage = ""
     @Published private(set) var settingsBusy = false
+    @Published var showNetworkSheet = false
+    @Published var networkBindings: [String: AccountNetworkBinding] = [:]
+    @Published var networkEnabled: Set<String> = []
+    @Published var networkMessage = ""
+    @Published var networkBusy = false
+    @Published var networkLoaded = false
     @Published var showSettingsSheet = false
     @Published var activeNotice: NoticePage?
     @Published var showFingerprint = false
@@ -1027,7 +1039,7 @@ final class VM: ObservableObject {
     }
 
     var hasPresentedSheet: Bool {
-        activeNotice != nil || showSettingsSheet || showUpdateSheet || showFingerprint || showAIPrompt
+        activeNotice != nil || showSettingsSheet || showNetworkSheet || showUpdateSheet || showFingerprint || showAIPrompt
     }
 
     func prepareOfficialReleaseNotice() {
@@ -1409,6 +1421,35 @@ final class VM: ObservableObject {
         """
     }
 
+    func loadNetworkBindings() {
+        guard !networkBusy else { return }
+        networkBusy = true; networkLoaded = false; networkMessage = ""
+        run(["account-network-get"]) { result in
+            self.networkBusy = false
+            guard result.succeeded, let data = result.output.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
+                  let bindings = try? JSONDecoder().decode([String: AccountNetworkBinding].self, from: data) else {
+                self.networkMessage = "读取账号网络绑定失败，请先确认已安装联动版核心"; return
+            }
+            self.networkBindings = bindings
+            self.networkEnabled = Set(bindings.keys)
+            self.networkLoaded = true
+        }
+    }
+
+    func saveNetworkBindings() {
+        guard networkLoaded, !networkBusy, !isBusy else { return }
+        var bindings: [String: AccountNetworkBinding] = [:]
+        for account in networkEnabled {
+            bindings[account] = networkBindings[account] ?? AccountNetworkBinding()
+        }
+        guard let data = try? JSONEncoder().encode(bindings), let json = String(data: data, encoding: .utf8) else { return }
+        networkBusy = true; isBusy = true
+        run(["account-network-set", json]) { result in
+            self.networkBusy = false; self.isBusy = false
+            self.networkMessage = result.succeeded ? "已保存。首次启用或更改规则后，请在 Clash Verge 重新激活订阅，再切换账号。" : "保存失败：请检查节点、固定公网 IPv4 和国家代码，或稍后重试。"
+        }
+    }
+
     func switchTo(_ target: String) {
         guard !isBusy, Self.accountLetters.contains(target) else { return }
         hideAfterSwitch?.cancel()
@@ -1579,6 +1620,7 @@ struct ContentView: View {
         }
         .sheet(isPresented: $vm.showAIPrompt) { AIPromptSheet(text: vm.aiPrompt) }
         .sheet(isPresented: $vm.showSettingsSheet) { CheckSettingsView(vm: vm) }
+        .sheet(isPresented: $vm.showNetworkSheet) { AccountNetworkView(vm: vm) }
         .sheet(item: $vm.activeNotice) { page in
             switch page {
             case .officialRelease:
@@ -1753,6 +1795,8 @@ struct ContentView: View {
                     .foregroundColor(ClaudeTheme.muted)
             }
             Text("代理客户端").font(.system(size: 13, weight: .medium)).foregroundColor(ClaudeTheme.ink)
+            Button("账号网络绑定") { vm.showNetworkSheet = true }
+                .disabled(vm.isBusy)
             Spacer()
             if vm.isSwitchingClient {
                 ProgressView().scaleEffect(0.6).frame(width: 16, height: 16)
@@ -2569,3 +2613,57 @@ struct SwitcherApp: App {
     }
 }
 #endif
+
+
+struct AccountNetworkView: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var vm: VM
+
+    private func field(_ account: String, _ key: WritableKeyPath<AccountNetworkBinding, String>) -> Binding<String> {
+        Binding(get: { (vm.networkBindings[account] ?? AccountNetworkBinding())[keyPath: key] }, set: { value in
+            var binding = vm.networkBindings[account] ?? AccountNetworkBinding()
+            binding[keyPath: key] = value
+            vm.networkBindings[account] = binding
+        })
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("账号网络绑定").font(.title2)
+                Spacer()
+                Button("关闭") { dismiss() }.disabled(vm.networkBusy)
+            }
+            Text("仅支持 macOS 桌面版与 Clash Verge，需先应用 WebRTC reject 策略（影响部分通话）。账号切换前先关闭 Claude，再切换节点、核对固定出口并重新安检。保存配置不会立即切换网络。")
+                .font(.callout)
+            ScrollView {
+                VStack(spacing: 12) {
+                    ForEach(VM.accountLetters, id: \.self) { account in
+                        GroupBox("账号 " + account) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Toggle("绑定独立网络", isOn: Binding(get: { vm.networkEnabled.contains(account) }, set: { enabled in
+                                    if enabled { vm.networkEnabled.insert(account) } else { vm.networkEnabled.remove(account) }
+                                }))
+                                if vm.networkEnabled.contains(account) {
+                                    TextField("Claude 专用代理组内的具体节点名称", text: field(account, \.node))
+                                    TextField("固定公网 IPv4", text: field(account, \.expected_ip))
+                                    TextField("国家代码，例如 SG（须与系统目标一致）", text: field(account, \.country))
+                                }
+                            }.padding(6)
+                        }
+                    }
+                }
+            }.disabled(vm.networkBusy || !vm.networkLoaded)
+            Text("启用任一绑定后，未绑定的账号会拒绝切换。节点必须已导入 Clash 的 Claude 专用组；Cage 的独立代理不会自动启动或导入。首次保存会备份并补充全局脚本规则，需要在 Clash 重新激活订阅。")
+                .font(.caption).foregroundColor(.secondary)
+            if !vm.networkMessage.isEmpty { Text(vm.networkMessage).font(.callout) }
+            HStack {
+                Button("重新读取") { vm.loadNetworkBindings() }.disabled(vm.networkBusy)
+                Spacer()
+                Button("保存绑定") { vm.saveNetworkBindings() }.disabled(vm.networkBusy || !vm.networkLoaded)
+            }
+        }.padding(24).frame(width: 580, height: 640)
+        .onAppear { vm.loadNetworkBindings() }
+        .interactiveDismissDisabled(vm.networkBusy)
+    }
+}
